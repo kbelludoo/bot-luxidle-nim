@@ -8,9 +8,12 @@ type
     character*: CharacterState
     running*: bool
     isHunting*: bool
+    isInGame*: bool
+    hasSentPlay*: bool
     kills*: int64
     gold*: int64
     exp*: int64
+    lastExp*: int64
     currentLevel*: int
     cbState*: string
     fatigue*: float
@@ -28,45 +31,87 @@ proc newBotInstance*(config: AccountConfig): BotInstance =
   result.socket = newLuxSocketClient(wsUrl)
   result.running = false
   result.isHunting = false
+  result.isInGame = false
+  result.hasSentPlay = false
   result.kills = 0
   result.gold = 0
   result.exp = 0
+  result.lastExp = 0
   result.currentLevel = 1
   result.cbState = "Closed"
   result.fatigue = 0.0
 
+proc extractFirstCharName(raw: string): string =
+  let marker = "\"characters\":[{\"name\":\""
+  let idx = raw.find(marker)
+  if idx < 0:
+    return ""
+  let startPos = idx + marker.len
+  let endPos = raw.find('"', startPos)
+  if endPos > startPos:
+    return raw[startPos ..< endPos]
+  return ""
+
 proc handleMessage*(self: BotInstance, raw: string) {.async.} =
   try:
+    let headLen = if raw.len < 96: raw.len else: 96
+    let head = raw[0 ..< headLen]
+
+    if "\"t\":\"account\"" in head:
+      echo fmt"👤 [{self.config.name}] Conta carregada no Lux Idle."
+      if not self.hasSentPlay:
+        var selectedName = self.config.credentials.characterName
+        if selectedName.len == 0:
+          selectedName = extractFirstCharName(raw)
+        if selectedName.len > 0:
+          self.hasSentPlay = true
+          echo fmt"🎮 [{self.config.name}] Entrando no personagem: {selectedName}"
+          discard await self.socket.sendJson(%*{"t": "play", "name": selectedName})
+      return
+
+    if "\"t\":\"welcome\"" in head:
+      self.isInGame = true
+      # Welcome also contains level/gold/exp/hunt near character, or wait for state updates;
+      # Check if hunt active substring appears without full DOM parse if needed, or let state update it.
+      echo fmt"🎮 [{self.config.name}] Personagem entrou no jogo (welcome)."
+      return
+
+    if "\"t\":\"actionCatalog\"" in head or raw.len > 250_000:
+      return
+
     let node = parseJson(raw)
     let t = node{"t"}.getStr("")
     case t
-    of "account":
-      echo fmt"👤 [{self.config.name}] Conta carregada no Lux Idle."
-      if node.hasKey("characters") and node["characters"].kind == JArray:
-        var selectedName = ""
-        for c in node["characters"]:
-          let cName = c{"name"}.getStr("")
-          let cLvl = c{"level"}.getInt(1)
-          if self.config.credentials.characterName.len > 0:
-            if cName == self.config.credentials.characterName:
-              selectedName = cName
-              break
-          else:
-            selectedName = cName
-            break
-        if selectedName.len > 0:
-          echo fmt"🎮 [{self.config.name}] Selecionando personagem: {selectedName}"
-          discard await self.socket.sendJson(%*{"t": "selectChar", "name": selectedName})
-    of "welcome", "state":
+    of "state":
+      self.isInGame = true
       if node.hasKey("character") and node["character"].kind == JObject:
         let c = node["character"]
-        let lvl = c{"level"}.getInt(1)
+        let lvl = c{"level"}.getInt(0)
         let goldVal = c{"gold"}.getBiggestInt(0)
-        if lvl > 0: self.currentLevel = lvl
-        if goldVal > 0: self.gold = goldVal
-        self.character.name = c{"name"}.getStr("")
-        self.character.level = lvl
-        self.character.gold = goldVal
+        let expVal = c{"exp"}.getBiggestInt(0)
+        let cName = c{"name"}.getStr("")
+        if lvl > 0:
+          self.currentLevel = lvl
+          self.character.level = lvl
+        if goldVal > 0:
+          self.gold = goldVal
+          self.character.gold = goldVal
+        if expVal > 0:
+          if self.lastExp > 0 and expVal > self.lastExp:
+            self.exp += (expVal - self.lastExp)
+            inc self.kills
+          self.lastExp = expVal
+        if cName.len > 0:
+          self.character.name = cName
+      if node.hasKey("hunt"):
+        if node["hunt"].kind == JObject and node["hunt"].len > 0:
+          self.isHunting = true
+        elif node["hunt"].kind == JNull:
+          self.isHunting = false
+    of "notice", "error":
+      let msg = node{"message"}.getStr(node{"msg"}.getStr(""))
+      if msg.len > 0:
+        echo fmt"ℹ️ [{self.config.name}] [{t}] {msg}"
     of "grupoConvite":
       let fromUser = node{"from"}.getStr("")
       echo fmt"👥 [{self.config.name}] Convite de party recebido de '{fromUser}'. Aceitando..."
@@ -79,45 +124,24 @@ proc handleMessage*(self: BotInstance, raw: string) {.async.} =
     discard
 
 proc performAutomationTick*(self: BotInstance) {.async.} =
-  if not self.socket.isConnected: return
+  if not self.socket.isConnected or not self.isInGame: return
 
   # 1. Auto-Hunt
   if self.config.settings.autoHunt and not self.isHunting:
     var target = self.config.settings.huntTarget
     if target.len == 0 or target == "auto":
-      if self.currentLevel < 20: target = "hunt-rotworms"
-      elif self.currentLevel < 50: target = "hunt-dragons"
-      else: target = "hunt-demons"
+      if self.currentLevel < 25: target = "troll-cave"
+      elif self.currentLevel < 90: target = "dark-pyramid"
+      else: target = "drefia-wyrm-caves"
     echo fmt"⚔️ [{self.config.name}] Iniciando caçada em '{target}'..."
     discard await self.socket.sendJson(%*{
       "t": "startHunt",
-      "hunt": target,
-      "mode": "online",
-      "distance": 0
+      "huntId": target,
+      "strategy": "nearest",
+      "mode": "cycle"
     })
     self.isHunting = true
     await pacingDelay(300, 500)
-
-  # 2. Blessings
-  if self.config.settings.autoBless:
-    for b in 1 .. 5:
-      discard await self.socket.sendJson(%*{"t": "buyBless", "blessing": b})
-      await pacingDelay(100, 250)
-
-  # 3. Quiver Auto (Paladino)
-  if self.config.settings.autoQuiver:
-    discard await self.socket.sendJson(%*{"t": "quiverAuto"})
-    await pacingDelay(150, 300)
-
-  # 4. Venda de loot
-  if self.config.settings.autoSell:
-    discard await self.socket.sendJson(%*{"t": "sellTrash"})
-    await pacingDelay(200, 400)
-
-  # 5. Diárias
-  if self.config.settings.autoDaily:
-    discard await self.socket.sendJson(%*{"t": "claimDaily"})
-    await pacingDelay(200, 400)
 
 proc readerLoop*(self: BotInstance) {.async.} =
   while self.running and self.socket.isConnected:
@@ -167,6 +191,8 @@ proc runLoop*(self: BotInstance) {.async.} =
 
     if self.running:
       self.isHunting = false
+      self.isInGame = false
+      self.hasSentPlay = false
       let reconnDelay = applyJitter(5000, 0.20)
       await sleepAsync(reconnDelay)
 
