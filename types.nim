@@ -18,6 +18,9 @@ type
     autoTasks*: bool
     autoQuiver*: bool
     autoCoinMarket*: bool
+    autoParty*: bool
+    partyLeader*: string
+    partyMembers*: seq[string]
 
   AccountConfig* = object
     id*: string
@@ -59,6 +62,9 @@ proc parseSettings(node: JsonNode): GameSettings =
   result.autoTasks = true
   result.autoQuiver = true
   result.autoCoinMarket = true
+  result.autoParty = false
+  result.partyLeader = ""
+  result.partyMembers = @[]
   if node != nil:
     if node.hasKey("huntTarget"): result.huntTarget = node["huntTarget"].getStr("auto")
     elif node.hasKey("hunt_target"): result.huntTarget = node["hunt_target"].getStr("auto")
@@ -83,6 +89,21 @@ proc parseSettings(node: JsonNode): GameSettings =
 
     if node.hasKey("autoCoinMarket"): result.autoCoinMarket = node["autoCoinMarket"].getBool(true)
     elif node.hasKey("auto_coin_market"): result.autoCoinMarket = node["auto_coin_market"].getBool(true)
+
+    if node.hasKey("autoParty"): result.autoParty = node["autoParty"].getBool(false)
+    elif node.hasKey("auto_party"): result.autoParty = node["auto_party"].getBool(false)
+
+    if node.hasKey("partyLeader"): result.partyLeader = node["partyLeader"].getStr("")
+    elif node.hasKey("party_leader"): result.partyLeader = node["party_leader"].getStr("")
+
+    var pmNode: JsonNode = nil
+    if node.hasKey("partyMembers"): pmNode = node["partyMembers"]
+    elif node.hasKey("party_members"): pmNode = node["party_members"]
+    if pmNode != nil and pmNode.kind == JArray:
+      for m in pmNode:
+        let s = m.getStr("")
+        if s.len > 0:
+          result.partyMembers.add(s)
 
 proc parseAccountConfig*(node: JsonNode): AccountConfig =
   result.id = node{"id"}.getStr("")

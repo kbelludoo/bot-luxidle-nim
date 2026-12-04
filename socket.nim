@@ -12,11 +12,13 @@ type
     isConnected*: bool
     url*: string
     origin*: string
+    bindIP*: string
 
-proc newLuxSocketClient*(url: string, origin: string = "https://luxidle.com.br"): LuxSocketClient =
+proc newLuxSocketClient*(url: string, origin: string = "https://luxidle.com.br", bindIP: string = ""): LuxSocketClient =
   new(result)
   result.url = url
   result.origin = if origin.len > 0: origin else: "https://luxidle.com.br"
+  result.bindIP = bindIP
   result.isConnected = false
 
 proc recvExact(sock: AsyncSocket, n: int): Future[string] {.async.} =
@@ -102,50 +104,67 @@ proc recvWsText(ws: WebSocket): Future[string] {.async.} =
     else:
       discard
 
-proc connectWebSocketStealth*(url: string, origin: string): Future[WebSocket] {.async.} =
+proc connectWebSocketStealth*(url: string, origin: string, bindIP: string = ""): Future[WebSocket] {.async.} =
   var ws = WebSocket()
   ws.masked = true
-  
-  var uri = parseUri(url)
-  case uri.scheme
-  of "wss": uri.scheme = "https"
-  of "ws": uri.scheme = "http"
-  else:
-    raise newException(WebSocketError, "Scheme " & uri.scheme & " not supported")
+
+  let uri = parseUri(url)
+  let isTls = case uri.scheme
+    of "wss": true
+    of "ws": false
+    else:
+      raise newException(WebSocketError, "Scheme " & uri.scheme & " not supported")
+
+  let host = uri.hostname
+  let port = if uri.port.len > 0: parseInt(uri.port) else: (if isTls: 443 else: 80)
+  var path = if uri.path.len > 0: uri.path else: "/"
+  if uri.query.len > 0:
+    path.add("?" & uri.query)
 
   var secStr = newString(16)
   for i in 0 ..< secStr.len:
     secStr[i] = char rand(255)
   let secKey = base64.encode(secStr)
 
-  let client = newAsyncHttpClient()
-  var upgraded = false
+  let sock = newAsyncSocket()
+  var ok = false
   defer:
-    if not upgraded:
-      try: client.close()
+    if not ok:
+      try: sock.close()
       except CatchableError: discard
 
-  client.headers = newHttpHeaders({
-    "Connection": "Upgrade",
-    "Upgrade": "websocket",
-    "Sec-WebSocket-Version": "13",
-    "Sec-WebSocket-Key": secKey,
-    "User-Agent": ChromeUserAgent,
-    "Origin": origin,
-    "sec-ch-ua": SecChUa,
-    "sec-ch-ua-mobile": "?0",
-    "sec-ch-ua-platform": "\"Windows\"",
-    "Accept-Encoding": "gzip, deflate, br, zstd",
-    "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7"
-  })
+  if bindIP.len > 0:
+    sock.bindAddr(Port(0), bindIP)
 
-  var res = await client.get($uri)
-  let hasUpgrade = res.headers.getOrDefault("Upgrade")
-  if hasUpgrade.toLowerAscii() != "websocket":
-    raise newException(WebSocketFailedUpgradeError, "Falha no upgrade para WebSocket")
+  await sock.connect(host, Port(port))
+  when defined(ssl):
+    if isTls:
+      let ctx = newContext(verifyMode = CVerifyNone)
+      ctx.wrapConnectedSocket(sock, handshakeAsClient, host)
 
-  ws.tcpSocket = client.getSocket()
-  upgraded = true
+  let req =
+    "GET " & path & " HTTP/1.1\r\n" &
+    "Host: " & host & "\r\n" &
+    "Upgrade: websocket\r\n" &
+    "Connection: Upgrade\r\n" &
+    "Sec-WebSocket-Key: " & secKey & "\r\n" &
+    "Sec-WebSocket-Version: 13\r\n" &
+    "Origin: " & origin & "\r\n" &
+    "User-Agent: " & ChromeUserAgent & "\r\n" &
+    "Accept-Language: pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7\r\n" &
+    "\r\n"
+  await sock.send(req)
+
+  let statusLine = await sock.recvLine()
+  if "101" notin statusLine:
+    raise newException(WebSocketFailedUpgradeError, "Falha no upgrade para WebSocket: " & statusLine)
+  while true:
+    let line = await sock.recvLine()
+    if line.len == 0 or line == "\r\n":
+      break
+
+  ws.tcpSocket = sock
+  ok = true
   ws.readyState = Open
   return ws
 
@@ -155,8 +174,8 @@ proc connect*(self: LuxSocketClient): Future[bool] {.async.} =
     except CatchableError: discard
     self.ws = nil
   try:
-    echo "[Lux Idle WS Stealth] Conectando a ", self.url
-    self.ws = await connectWebSocketStealth(self.url, self.origin)
+    echo "[Lux Idle WS Stealth] Conectando a ", self.url, " (bindIP=", self.bindIP, ")"
+    self.ws = await connectWebSocketStealth(self.url, self.origin, self.bindIP)
     self.isConnected = true
     result = true
   except CatchableError as e:
@@ -179,6 +198,14 @@ proc sendJson*(self: LuxSocketClient, val: JsonNode): Future[bool] {.async.} =
       self.ws = nil
     result = false
 
+proc disconnect*(self: LuxSocketClient) =
+  if self == nil: return
+  self.isConnected = false
+  if self.ws != nil:
+    try: self.ws.close()
+    except CatchableError: discard
+    self.ws = nil
+
 proc readMessage*(self: LuxSocketClient): Future[string] {.async.} =
   if self == nil or not self.isConnected or self.ws == nil:
     return ""
@@ -186,9 +213,5 @@ proc readMessage*(self: LuxSocketClient): Future[string] {.async.} =
     result = await recvWsText(self.ws)
   except CatchableError as e:
     echo "[Lux Idle WS] Desconectado: ", e.msg
-    self.isConnected = false
-    if self.ws != nil:
-      try: self.ws.close()
-      except CatchableError: discard
-      self.ws = nil
+    self.disconnect()
     result = ""

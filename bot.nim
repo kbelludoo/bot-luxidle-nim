@@ -15,8 +15,21 @@ type
     exp*: int64
     lastExp*: int64
     currentLevel*: int
+    inGameTicks*: int
+    partyTick*: int
+    partyJoined*: seq[string]
     cbState*: string
     fatigue*: float
+
+proc isPartyLeader(self: BotInstance): bool =
+  self.config.settings.autoParty and
+    self.config.settings.partyLeader.len > 0 and
+    self.config.settings.partyLeader.toLowerAscii() == self.config.credentials.characterName.toLowerAscii()
+
+proc isPartyMember(self: BotInstance): bool =
+  self.config.settings.autoParty and
+    self.config.settings.partyLeader.len > 0 and
+    self.config.settings.partyLeader.toLowerAscii() != self.config.credentials.characterName.toLowerAscii()
 
 proc newBotInstance*(config: AccountConfig): BotInstance =
   new(result)
@@ -28,7 +41,7 @@ proc newBotInstance*(config: AccountConfig): BotInstance =
                 let scheme = if orig.startsWith("https"): "wss" else: "ws"
                 var host = orig.replace("https://", "").replace("http://", "").strip(chars = {'/'})
                 scheme & "://" & host & "/ws?livro=1&cacadas=1"
-  result.socket = newLuxSocketClient(wsUrl)
+  result.socket = newLuxSocketClient(wsUrl, "https://luxidle.com.br", config.bindIP)
   result.running = false
   result.isHunting = false
   result.isInGame = false
@@ -38,6 +51,9 @@ proc newBotInstance*(config: AccountConfig): BotInstance =
   result.exp = 0
   result.lastExp = 0
   result.currentLevel = 1
+  result.inGameTicks = 0
+  result.partyTick = 0
+  result.partyJoined = @[]
   result.cbState = "Closed"
   result.fatigue = 0.0
 
@@ -108,14 +124,36 @@ proc handleMessage*(self: BotInstance, raw: string) {.async.} =
           self.isHunting = true
         elif node["hunt"].kind == JNull:
           self.isHunting = false
+          self.partyJoined = @[]
     of "notice", "error":
       let msg = node{"message"}.getStr(node{"msg"}.getStr(""))
       if msg.len > 0:
         echo fmt"ℹ️ [{self.config.name}] [{t}] {msg}"
+        if t == "error" and msg.endsWith("já está na sua caçada"):
+          let parts = msg.split(' ')
+          if parts.len > 0:
+            let mLow = parts[0].toLowerAscii()
+            if mLow.len > 0 and mLow notin self.partyJoined:
+              self.partyJoined.add(mLow)
+    of "authError":
+      let msg = node{"message"}.getStr(node{"msg"}.getStr(""))
+      if msg.len > 0:
+        echo fmt"ℹ️ [{self.config.name}] [authError] {msg}"
+      await sleepAsync(30000)
+      self.socket.disconnect()
     of "grupoConvite":
       let fromUser = node{"from"}.getStr("")
-      echo fmt"👥 [{self.config.name}] Convite de party recebido de '{fromUser}'. Aceitando..."
+      echo fmt"👥 [{self.config.name}] Convite de grupo recebido de '{fromUser}'. Aceitando..."
       discard await self.socket.sendJson(%*{"t": "grupo", "action": "aceitar"})
+    of "partyInvite":
+      let fromUser = node{"from"}.getStr("")
+      echo fmt"⚔️ [{self.config.name}] Convite de caçada em party recebido de '{fromUser}'. Aceitando..."
+      discard await self.socket.sendJson(%*{"t": "party", "action": "accept"})
+      self.isHunting = true
+    of "pedidoDeEntrada":
+      let fromUser = node{"from"}.getStr("")
+      echo fmt"✅ [{self.config.name}] Pedido de entrada na caçada de '{fromUser}'. Aceitando..."
+      discard await self.socket.sendJson(%*{"t": "party", "action": "aceitarPedido"})
     of "pong", "coinMarket":
       discard
     else:
@@ -126,22 +164,61 @@ proc handleMessage*(self: BotInstance, raw: string) {.async.} =
 proc performAutomationTick*(self: BotInstance) {.async.} =
   if not self.socket.isConnected or not self.isInGame: return
 
-  # 1. Auto-Hunt
-  if self.config.settings.autoHunt and not self.isHunting:
-    var target = self.config.settings.huntTarget
-    if target.len == 0 or target == "auto":
-      if self.currentLevel < 25: target = "troll-cave"
-      elif self.currentLevel < 90: target = "dark-pyramid"
-      else: target = "drefia-wyrm-caves"
-    echo fmt"⚔️ [{self.config.name}] Iniciando caçada em '{target}'..."
-    discard await self.socket.sendJson(%*{
-      "t": "startHunt",
-      "huntId": target,
-      "strategy": "nearest",
-      "mode": "cycle"
-    })
-    self.isHunting = true
-    await pacingDelay(300, 500)
+  inc self.inGameTicks
+  inc self.partyTick
+
+  if self.isPartyLeader():
+    if self.partyTick == 1 or self.partyTick mod 5 == 0:
+      var pendingMembers: seq[string] = @[]
+      for m in self.config.settings.partyMembers:
+        if m.toLowerAscii() notin self.partyJoined:
+          pendingMembers.add(m)
+      if pendingMembers.len > 0:
+        let membersStr = pendingMembers.join(", ")
+        echo fmt"📣 [{self.config.name}] Enviando convites de party para {membersStr}..."
+        for m in pendingMembers:
+          if not self.isHunting:
+            discard await self.socket.sendJson(%*{"t": "grupo", "action": "convidar", "name": m})
+          else:
+            discard await self.socket.sendJson(%*{"t": "party", "action": "invite", "name": m})
+          await pacingDelay(150, 300)
+
+    if self.inGameTicks >= 4 and self.config.settings.autoHunt and not self.isHunting:
+      var target = self.config.settings.huntTarget
+      if target.len == 0 or target == "auto":
+        if self.currentLevel < 25: target = "troll-cave"
+        elif self.currentLevel < 90: target = "dark-pyramid"
+        else: target = "drefia-wyrm-caves"
+      echo fmt"⚔️ [{self.config.name}] Iniciando caçada em grupo em '{target}'..."
+      discard await self.socket.sendJson(%*{
+        "t": "startHunt",
+        "huntId": target,
+        "strategy": "nearest",
+        "mode": "cycle"
+      })
+      self.isHunting = true
+      await pacingDelay(300, 500)
+  elif self.isPartyMember():
+    if not self.isHunting and self.inGameTicks >= 6 and self.partyTick mod 7 == 0:
+      echo fmt"🙋 [{self.config.name}] Pedindo entrada na caçada de '{self.config.settings.partyLeader}'..."
+      discard await self.socket.sendJson(%*{"t": "party", "action": "pedir", "name": self.config.settings.partyLeader})
+      await pacingDelay(200, 400)
+  else:
+    if self.config.settings.autoHunt and not self.isHunting:
+      var target = self.config.settings.huntTarget
+      if target.len == 0 or target == "auto":
+        if self.currentLevel < 25: target = "troll-cave"
+        elif self.currentLevel < 90: target = "dark-pyramid"
+        else: target = "drefia-wyrm-caves"
+      echo fmt"⚔️ [{self.config.name}] Iniciando caçada em '{target}'..."
+      discard await self.socket.sendJson(%*{
+        "t": "startHunt",
+        "huntId": target,
+        "strategy": "nearest",
+        "mode": "cycle"
+      })
+      self.isHunting = true
+      await pacingDelay(300, 500)
 
 proc readerLoop*(self: BotInstance) {.async.} =
   while self.running and self.socket.isConnected:
@@ -193,6 +270,9 @@ proc runLoop*(self: BotInstance) {.async.} =
       self.isHunting = false
       self.isInGame = false
       self.hasSentPlay = false
+      self.inGameTicks = 0
+      self.partyTick = 0
+      self.partyJoined = @[]
       let reconnDelay = applyJitter(5000, 0.20)
       await sleepAsync(reconnDelay)
 
