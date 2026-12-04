@@ -7,3 +7,7 @@ accounts.json
 .secrets.json
 nimcache/
 bot-luxidle-linux-nim
+
+tmp/
+*.tmp
+

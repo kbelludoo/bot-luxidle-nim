@@ -1,25 +1,71 @@
-import std/[asyncdispatch, json, strutils]
+import std/[asyncdispatch, base64, httpclient, httpcore, json, net, random, strutils, uri]
 import ws
+
+const
+  ChromeUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+  SecChUa = "\"Chromium\";v=\"128\", \"Not;A=Brand\";v=\"24\", \"Google Chrome\";v=\"128\""
 
 type
   LuxSocketClient* = ref object
     ws*: WebSocket
     isConnected*: bool
     url*: string
+    origin*: string
 
-proc newLuxSocketClient*(url: string): LuxSocketClient =
+proc newLuxSocketClient*(url: string, origin: string = "https://luxidle.com"): LuxSocketClient =
   new(result)
   result.url = url
+  result.origin = if origin.len > 0: origin else: "https://luxidle.com"
   result.isConnected = false
+
+proc connectWebSocketStealth*(url: string, origin: string): Future[WebSocket] {.async.} =
+  var ws = WebSocket()
+  ws.masked = true
+  
+  var uri = parseUri(url)
+  case uri.scheme
+  of "wss": uri.scheme = "https"
+  of "ws": uri.scheme = "http"
+  else:
+    raise newException(WebSocketError, "Scheme " & uri.scheme & " not supported")
+
+  var secStr = newString(16)
+  for i in 0 ..< secStr.len:
+    secStr[i] = char rand(255)
+  let secKey = base64.encode(secStr)
+
+  let client = newAsyncHttpClient()
+  client.headers = newHttpHeaders({
+    "Connection": "Upgrade",
+    "Upgrade": "websocket",
+    "Sec-WebSocket-Version": "13",
+    "Sec-WebSocket-Key": secKey,
+    "User-Agent": ChromeUserAgent,
+    "Origin": origin,
+    "sec-ch-ua": SecChUa,
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": "\"Windows\"",
+    "Accept-Encoding": "gzip, deflate, br, zstd",
+    "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7"
+  })
+
+  var res = await client.get($uri)
+  let hasUpgrade = res.headers.getOrDefault("Upgrade")
+  if hasUpgrade.toLowerAscii() != "websocket":
+    raise newException(WebSocketFailedUpgradeError, "Falha no upgrade para WebSocket")
+
+  ws.tcpSocket = client.getSocket()
+  ws.readyState = Open
+  return ws
 
 proc connect*(self: LuxSocketClient): Future[bool] {.async.} =
   try:
-    echo "[Lux Idle WS] Conectando a ", self.url
-    self.ws = await newWebSocket(self.url)
+    echo "[Lux Idle WS Stealth] Conectando a ", self.url
+    self.ws = await connectWebSocketStealth(self.url, self.origin)
     self.isConnected = true
     result = true
   except CatchableError as e:
-    echo "[Lux Idle WS] Erro de conexão WebSocket: ", e.msg
+    echo "[Lux Idle WS Stealth] Erro de conexão WebSocket: ", e.msg
     self.isConnected = false
     result = false
 
