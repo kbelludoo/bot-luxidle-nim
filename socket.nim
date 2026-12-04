@@ -35,6 +35,12 @@ proc connectWebSocketStealth*(url: string, origin: string): Future[WebSocket] {.
   let secKey = base64.encode(secStr)
 
   let client = newAsyncHttpClient()
+  var upgraded = false
+  defer:
+    if not upgraded:
+      try: client.close()
+      except CatchableError: discard
+
   client.headers = newHttpHeaders({
     "Connection": "Upgrade",
     "Upgrade": "websocket",
@@ -55,10 +61,15 @@ proc connectWebSocketStealth*(url: string, origin: string): Future[WebSocket] {.
     raise newException(WebSocketFailedUpgradeError, "Falha no upgrade para WebSocket")
 
   ws.tcpSocket = client.getSocket()
+  upgraded = true
   ws.readyState = Open
   return ws
 
 proc connect*(self: LuxSocketClient): Future[bool] {.async.} =
+  if self.ws != nil:
+    try: self.ws.close()
+    except CatchableError: discard
+    self.ws = nil
   try:
     echo "[Lux Idle WS Stealth] Conectando a ", self.url
     self.ws = await connectWebSocketStealth(self.url, self.origin)
@@ -70,7 +81,7 @@ proc connect*(self: LuxSocketClient): Future[bool] {.async.} =
     result = false
 
 proc sendJson*(self: LuxSocketClient, val: JsonNode): Future[bool] {.async.} =
-  if self == nil or not self.isConnected:
+  if self == nil or not self.isConnected or self.ws == nil:
     return false
   try:
     await self.ws.send($val)
@@ -78,13 +89,21 @@ proc sendJson*(self: LuxSocketClient, val: JsonNode): Future[bool] {.async.} =
   except CatchableError as e:
     echo "[Lux Idle WS] Erro ao enviar pacote: ", e.msg
     self.isConnected = false
+    if self.ws != nil:
+      try: self.ws.close()
+      except CatchableError: discard
+      self.ws = nil
     result = false
 
 proc readMessage*(self: LuxSocketClient): Future[string] {.async.} =
-  if self == nil or not self.isConnected:
+  if self == nil or not self.isConnected or self.ws == nil:
     return ""
   try:
     result = await self.ws.receiveStrPacket()
   except CatchableError as e:
     self.isConnected = false
+    if self.ws != nil:
+      try: self.ws.close()
+      except CatchableError: discard
+      self.ws = nil
     result = ""
