@@ -7,6 +7,7 @@ type
     socket*: LuxSocketClient
     character*: CharacterState
     running*: bool
+    banned*: bool
     isHunting*: bool
     isInGame*: bool
     hasSentPlay*: bool
@@ -43,6 +44,7 @@ proc newBotInstance*(config: AccountConfig): BotInstance =
                 scheme & "://" & host & "/ws?livro=1&cacadas=1"
   result.socket = newLuxSocketClient(wsUrl, "https://luxidle.com.br", config.bindIP)
   result.running = false
+  result.banned = false
   result.isHunting = false
   result.isInGame = false
   result.hasSentPlay = false
@@ -56,6 +58,19 @@ proc newBotInstance*(config: AccountConfig): BotInstance =
   result.partyJoined = @[]
   result.cbState = "Closed"
   result.fatigue = 0.0
+
+proc isBanMessage(msg: string): bool =
+  let low = msg.toLowerAscii()
+  ("ban" in low) or ("suspens" in low) or ("bloquead" in low)
+
+proc stopBanned(self: BotInstance, msg: string) =
+  self.banned = true
+  self.running = false
+  self.isHunting = false
+  self.isInGame = false
+  self.cbState = "Banned"
+  echo fmt"🚫 [{self.config.name}] CONTA BANIDA ({msg}) — encerrando bot desta conta para liberar memória."
+  self.socket.disconnect()
 
 proc extractFirstCharName(raw: string): string =
   let marker = "\"characters\":[{\"name\":\""
@@ -128,6 +143,9 @@ proc handleMessage*(self: BotInstance, raw: string) {.async.} =
     of "notice", "error":
       let msg = node{"message"}.getStr(node{"msg"}.getStr(""))
       if msg.len > 0:
+        if isBanMessage(msg):
+          self.stopBanned(msg)
+          return
         echo fmt"ℹ️ [{self.config.name}] [{t}] {msg}"
         if t == "error" and msg.endsWith("já está na sua caçada"):
           let parts = msg.split(' ')
@@ -137,6 +155,9 @@ proc handleMessage*(self: BotInstance, raw: string) {.async.} =
               self.partyJoined.add(mLow)
     of "authError":
       let msg = node{"message"}.getStr(node{"msg"}.getStr(""))
+      if isBanMessage(msg):
+        self.stopBanned(msg)
+        return
       if msg.len > 0:
         echo fmt"ℹ️ [{self.config.name}] [authError] {msg}"
       await sleepAsync(30000)
@@ -232,7 +253,7 @@ proc runLoop*(self: BotInstance) {.async.} =
   self.running = true
   echo fmt"🚀 Bot [{self.config.name}] (Lux Idle Online) conectado com protocolo nativo."
 
-  while self.running:
+  while self.running and not self.banned:
     let connected = await self.socket.connect()
     if connected:
       # Handshake inicial
@@ -266,7 +287,7 @@ proc runLoop*(self: BotInstance) {.async.} =
     else:
       echo fmt"⚠️ [{self.config.name}] Falha na conexão WS. Reconectando em breve..."
 
-    if self.running:
+    if self.running and not self.banned:
       self.isHunting = false
       self.isInGame = false
       self.hasSentPlay = false
@@ -276,4 +297,5 @@ proc runLoop*(self: BotInstance) {.async.} =
       let reconnDelay = applyJitter(5000, 0.20)
       await sleepAsync(reconnDelay)
 
+  self.socket.disconnect()
   echo fmt"🛑 Bot [{self.config.name}] finalizado."

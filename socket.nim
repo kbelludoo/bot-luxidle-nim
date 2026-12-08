@@ -6,6 +6,13 @@ const
   SecChUa = "\"Chromium\";v=\"128\", \"Not;A=Brand\";v=\"24\", \"Google Chrome\";v=\"128\""
   MaxWsFrameBytes = 16 * 1024 * 1024
 
+when defined(ssl):
+  var sharedSslCtx {.threadvar.}: SslContext
+  proc getSharedSslCtx(): SslContext =
+    if sharedSslCtx.isNil:
+      sharedSslCtx = newContext(verifyMode = CVerifyNone)
+    return sharedSslCtx
+
 type
   LuxSocketClient* = ref object
     ws*: WebSocket
@@ -139,7 +146,7 @@ proc connectWebSocketStealth*(url: string, origin: string, bindIP: string = ""):
   await sock.connect(host, Port(port))
   when defined(ssl):
     if isTls:
-      let ctx = newContext(verifyMode = CVerifyNone)
+      let ctx = getSharedSslCtx()
       ctx.wrapConnectedSocket(sock, handshakeAsClient, host)
 
   let req =

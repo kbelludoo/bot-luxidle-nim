@@ -13,7 +13,22 @@ proc formatNumber(n: int64): string =
 
 proc runTicker(sup: Supervisor) {.async.} =
   var tick: int64 = 0
+  var idlePrinted = false
   while true:
+    let bots = sup.getBots()
+    var activeRunning = 0
+    for b in bots:
+      if b.running:
+        inc activeRunning
+
+    if activeRunning == 0:
+      if not idlePrinted:
+        echo fmt"[Console Ticker] Nenhuma conta ativa ({bots.len} configuradas). Modo economia de memória."
+        idlePrinted = true
+      await sleepAsync(60_000)
+      continue
+
+    idlePrinted = false
     let jitter = 0.8 + rand(0.4)
     await sleepAsync((4000.0 * jitter).int)
     inc tick
@@ -21,14 +36,13 @@ proc runTicker(sup: Supervisor) {.async.} =
     var totalKills: int64 = 0
     var totalGold: int64 = 0
     var totalExp: int64 = 0
-    let bots = sup.getBots()
 
     for b in bots:
       totalKills += b.kills
       totalGold += b.gold
       totalExp += b.exp
 
-    echo fmt"[Console Ticker #{tick}] Contas: {bots.len} | Kills: {totalKills} | Lux Coins: {formatNumber(totalGold)} | Exp: {formatNumber(totalExp)}"
+    echo fmt"[Console Ticker #{tick}] Contas: {activeRunning}/{bots.len} | Kills: {totalKills} | Lux Coins: {formatNumber(totalGold)} | Exp: {formatNumber(totalExp)}"
 
 proc main() =
   echo "================================================================================"
