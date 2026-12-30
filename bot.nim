@@ -1,5 +1,5 @@
 import std/[asyncdispatch, json, strformat, strutils, times]
-import types, socket, stealth
+import types, socket, stealth, mini_ia
 
 type
   BotInstance* = ref object
@@ -252,9 +252,14 @@ proc readerLoop*(self: BotInstance) {.async.} =
 proc runLoop*(self: BotInstance) {.async.} =
   self.running = true
   echo fmt"🚀 Bot [{self.config.name}] (Lux Idle Online) conectado com protocolo nativo."
+  var miniIa = novaMiniIaLuxIdle()
+  var desconexoesSeguidas = 0
+  var conectadoDesde = epochTime()
 
   while self.running and not self.banned:
     let connected = await self.socket.connect()
+    if connected:
+      conectadoDesde = epochTime()
     if connected:
       # Handshake inicial
       discard await self.socket.sendJson(%*{"t": "delta", "on": true, "sessao": true, "fundo": true})
@@ -294,7 +299,20 @@ proc runLoop*(self: BotInstance) {.async.} =
       self.inGameTicks = 0
       self.partyTick = 0
       self.partyJoined = @[]
-      let reconnDelay = applyJitter(5000, 0.20)
+      # Mini IA especialista: ajusta so a espera de reconexao,
+      # com limite; nenhuma regra do jogo muda.
+      inc desconexoesSeguidas
+      let medidasIa = MedidasLuxIdle(
+        desconexoesSeguidas: desconexoesSeguidas.float,
+        minutosConectado: (epochTime() - conectadoDesde) / 60.0,
+        falhasPing: 0.0,
+        nivel: self.currentLevel.float)
+      let espera = miniIa.reconexaoMs(medidasIa)
+      miniIa.registrarResultado(medidasIa,
+        (epochTime() - conectadoDesde) > 60.0)
+      if (epochTime() - conectadoDesde) > 60.0:
+        desconexoesSeguidas = 0
+      let reconnDelay = applyJitter(espera, 0.20)
       await sleepAsync(reconnDelay)
 
   self.socket.disconnect()
